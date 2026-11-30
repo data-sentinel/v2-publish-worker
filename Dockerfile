@@ -1,10 +1,11 @@
-# Data Sentinel publish worker (V2) - to WORKER-STANDARD 2026-46-10, architect 2026-47-46 with note 2026-47-47
+# Data Sentinel publish worker (V2) 2026.48.1 - to worker core standard 2026-48-37, architect 2026-47-46 with note 2026-47-47,
+# specification 2026-48-87 with note 2026-48-93. The service block to run it: deploy/ds_publish_worker.example.yml
 FROM python:3.13-slim-trixie
 
 ARG DS_UID=10001
 ARG DS_GID=10001
 
-# Who it is. On DEV the services are ds_publish_01 to ds_publish_04 on 5701 to 5704, set in the compose file.
+# Who it is: the defaults only. On DEV the services are ds_publish_worker_01 to _04 on 5091 to 5094, set in the stack file.
 ENV DS_SERVICE=ds_publish \
     DS_SERVICE_EXTERNAL_HOST=ds_publish \
     DS_SERVICE_EXTERNAL_PORT=5700 \

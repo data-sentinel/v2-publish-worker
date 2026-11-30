@@ -4,27 +4,36 @@
 # more is coming. All of the publishing is done inside the database by that one call: the worker sends and receives
 # ids and counts, and nothing else. It connects to no data source and reads and writes no table.
 #
-# Built to WORKER-STANDARD 2026-46-10 and to architect 2026-47-46 (01-publish-worker.md), as architect 2026-47-47
-# amends it. Where publish differs from the standard, 01 section 2 says so.
+# Since 2026.48.1 it also takes a row of upkeep (classification: a program's objects worked out again after a change),
+# steps a free row while its queue waits, and finishes its run's containers before its queue is complete. That work too
+# is done inside the database; the worker reads nothing about levels.
+#
+# Built to worker core standard 2026-48-37 (library/worker-standard), to architect 2026-47-46 (01-publish-worker.md) as
+# note 2026-47-47 amends it, and to specification 2026-48-87 as note 2026-48-93 amends it, against db 2026-48-14
+# (contract 2026.48.60.16). Where publish differs from the standard, 01 section 2 says so.
 #
 # Layout of this file
-#   1  settings            one Settings class, read once; a value that can't be used exits 2
+#   1  settings            one Settings class, read once; a value that can't be used exits 2; the worker's report
 #   2  logs                one format; ids, codes and counts only
 #   3  reasons and health  code + params + one English sentence
 #   4  the database        three links: the listen link, the pool of 4, and the batch connection
-#   5  the contract        the eight functions this worker calls, checked at start and after a break
-#   6  the claim           one queue: batches, the lease, the five ways of giving it up
+#   5  the contract        the eight functions this worker calls, and the four of upkeep, decided once at start
+#   6  the claim           one queue: batches, the lease, the five ways of giving it up, the run's containers
+#   6b the row             one row of upkeep: step until closed, let go on SIGTERM, failed after four failed calls
 #   7  the service         check-in, heartbeat, contract checks, reconnects, resume, the idle loop
 #   8  endpoints           /health /ready /status
-#   9  main                uvicorn, SIGTERM
+#   9  main                the report, uvicorn, SIGTERM
 #
 #__version__ = '2026.47.1'   # first build: architect package 2026-47-46, with note 2026-47-47
-__version__ = '2026.47.1'
+#__version__ = '2026.48.1'   # upkeep and a run's containers (spec 2026-48-87, note 2026-48-93), standard 2026-48-37
+__version__ = '2026.48.1'
+STANDARD = "2026-48-37"
 
 import asyncio
 import json
 import logging
 import os
+import platform
 import random
 import sys
 import time
@@ -50,6 +59,15 @@ SHUTDOWN_SEC = 32            # SIGTERM: everything, inside the service's 40-seco
 RETRYABLE_MAX = 5            # 40P01 / 40001 from the batch: called again at once, five in a row is a failure
 FINAL_TRIES = 3              # a complete or a release: three timeouts, or the same refusal three times
 SLOW_BATCH_MS = 10000
+UPKEEP_KINDS = ("classification",)   # the kinds of upkeep this worker takes (capabilities.upkeep)
+STEP_BUDGET_MS = 500                 # a step of upkeep: the database's ceiling (1 to 500)
+INSIDE_BUDGET_MS = 3000              # finishing a run's containers before complete (1 to 3,000)
+INSIDE_BUSY_BUDGET_MS = 500          # the run's containers between batches, once a minute
+BETWEEN_BATCHES_SEC = 60             # a busy queue: an idle step, and the containers, at most once a minute each
+STEP_FAILED_TRIES = 4                # a row: four failed calls, then it is let go as failed
+STEP_RETRY_WAITS = (1, 2, 4)         # between those calls
+WAITED_PAUSE_SEC = 1.0               # a step that only waited: a second, then the next
+INSIDE_TAKEN_WAIT_SEC = 2.0          # containers another worker has in hand: two seconds, then ask again
 
 log = logging.getLogger("ds_publish")
 
@@ -159,13 +177,106 @@ class Settings(object):
         self.budget = integer("DS_PUBLISH_BUDGET", 200000, 1, 100000000)
         self.statement_min = integer("DS_PUBLISH_STATEMENT_MIN", 30, 1, 120)
 
-    def describe(self):
-        """The settings for the start line: no secret, the password file by its path only."""
-        return kv(service=self.service, address=self.address, port=self.port,
-                  db=str(self.db_host) + ":" + str(self.db_port) + "/" + str(self.db_name), user=self.db_user,
-                  poll_sec=self.poll_sec, heartbeat_sec=self.heartbeat_sec,
-                  budget=self.budget, statement_min=self.statement_min, log_dir=self.log_dir,
-                  log_level=self.log_level)
+
+
+# ---- the worker's report (standard 2026-48-37 section 18): what it was given and what it can do
+# Every setting the worker knows, in the report's fixed order: (name, default, hidden). A hidden one is a connection
+# value: shown as set or not, never its value.
+SETTINGS_KNOWN = (
+    ("DS_SERVICE", "ds_publish", False),
+    ("DS_SERVICE_EXTERNAL_HOST", None, False),            # default: DS_SERVICE
+    ("DS_SERVICE_EXTERNAL_PORT", "5700", False),
+    ("DS_DB_HOST", None, True),                           # default: the secret file repository_host
+    ("DS_DB_PORT", "5432", True),
+    ("DS_DB_NAME", "data_sentinel", True),
+    ("DS_DB_USER", "sentinel_worker", True),
+    ("DS_DB_PASSWORD_FILE", SECRETS_DIR + "/sentinel_worker_password", False),
+    ("DS_POLL_SEC", "5", False),
+    ("DS_HEARTBEAT_SEC", "30", False),
+    ("DS_PUBLISH_BUDGET", "200000", False),
+    ("DS_PUBLISH_STATEMENT_MIN", "30", False),
+    ("DS_LOG_DIR", "/mnt/logs", False),
+    ("DS_LOG_LEVEL", "info", False),
+)
+SECRET_FILES = ("repository_host", "repository_port", "repository_name", "repository_username")
+
+
+def _file_state(path):
+    """found, not_found or unreadable: never the content, never its length."""
+    if not os.path.exists(path):
+        return "not_found"
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+        return "found"
+    except OSError:
+        return "unreadable"
+
+
+def _platform():
+    m = platform.machine().lower()
+    return "linux/" + {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(m, m)
+
+
+def build_report(env=None):
+    """(the report as one document, the same as log lines). One function, used for the log at start and for the
+    check-in, so the two never disagree. Built from the environment as it is, before the settings are checked."""
+    e = os.environ if env is None else env
+
+    def raw(name):
+        v = e.get(name)
+        v = v.strip() if isinstance(v, str) else v
+        return v or None
+
+    settings, lines = [], []
+    try:
+        uid, gid = os.getuid(), os.getgid()
+    except AttributeError:
+        uid = gid = None
+    lines.append("report " + kv(uid=uid, gid=gid))
+    for name, default, hidden in SETTINGS_KNOWN:
+        v = raw(name)
+        if name == "DS_SERVICE_EXTERNAL_HOST":
+            default = raw("DS_SERVICE") or "ds_publish"
+        if name == "DS_DB_HOST" and _file_state(os.path.join(SECRETS_DIR, "repository_host")) == "found":
+            default = "(secret)"
+        frm = "set" if v is not None else ("default" if default is not None else "missing")
+        item = {"name": name, "value": None if hidden else (v if v is not None else default), "from": frm}
+        if hidden:
+            item["hidden"] = True
+            lines.append("report setting " + name + " " + kv(**{"from": frm}))
+        else:
+            lines.append("report setting " + name + "=" + str(item["value"]) + " " + kv(**{"from": frm}))
+        settings.append(item)
+    sd_exists = os.path.isdir(SECRETS_DIR)
+    sd_list = sd_exists and os.access(SECRETS_DIR, os.R_OK | os.X_OK)
+    lines.append("report secrets_dir path=" + SECRETS_DIR + " " + kv(exists="yes" if sd_exists else "no",
+                                                                     listable="yes" if sd_list else "no"))
+    secrets = []
+    for n in SECRET_FILES:
+        st = _file_state(os.path.join(SECRETS_DIR, n))
+        secrets.append({"name": n, "state": st})
+        lines.append("report secret " + n + " " + kv(state=st))
+    pw = raw("DS_DB_PASSWORD_FILE") or (SECRETS_DIR + "/sentinel_worker_password")
+    st = _file_state(pw)
+    secrets.append({"name": os.path.basename(pw), "state": st})
+    lines.append("report password_file path=" + pw + " " + kv(state=st))
+    logdir = raw("DS_LOG_DIR") or "/mnt/logs"
+    l_exists = os.path.isdir(logdir)
+    l_usable = l_exists and os.access(logdir, os.W_OK | os.X_OK)
+    folders = [{"setting": "DS_LOG_DIR", "path": logdir, "needs": "write", "exists": l_exists, "usable": l_usable}]
+    lines.append("report folder DS_LOG_DIR path=" + logdir + " " + kv(needs="write", exists="yes" if l_exists else "no",
+                                                                       usable="yes" if l_usable else "no"))
+    known = {n for n, _d, _h in SETTINGS_KNOWN}
+    unknown = sorted(k for k in e if k.startswith("DS_") and k not in known)
+    lines.append("report unknown_settings names=" + (",".join(unknown) if unknown else "-"))
+    doc = {"standard": STANDARD,
+           "build": {"worker": __version__, "connect": None, "python": sys.version.split()[0], "platform": _platform(),
+                     "uid": uid, "gid": gid},
+           "mode": None, "settings": settings, "secrets": secrets, "folders": folders,
+           "reads": [],              # publish reads no data source: it works on what the database holds
+           "loaded": [], "unknown_settings": unknown}
+    return doc, lines
 
 
 # =====================================================================================
@@ -186,7 +297,18 @@ class _NoTraceback(logging.Formatter):
         return line.splitlines()[0] if line else line
 
 
-def setup_logging(settings):
+report_log = logging.getLogger("ds_publish.report")    # the report and the settings' verdict: written at any level
+
+
+def setup_logging(env=None):
+    """Set up from the environment as it is, before the settings are checked, so the report is in the log file too
+    when a setting is wrong (standard 18.1). A level that can't be used is info here; the settings then say so."""
+    e = os.environ if env is None else env
+    service = (e.get("DS_SERVICE") or "").strip() or "ds_publish"
+    log_dir = (e.get("DS_LOG_DIR") or "").strip() or "/mnt/logs"
+    level = (e.get("DS_LOG_LEVEL") or "").strip().lower() or "info"
+    if level not in ("debug", "info", "warning", "error"):
+        level = "info"
     fmt = _NoTraceback("%(asctime)s|%(levelname)s|%(message)s")
     root = logging.getLogger()
     for h in list(root.handlers):
@@ -194,15 +316,19 @@ def setup_logging(settings):
     out = logging.StreamHandler(sys.stdout)
     out.setFormatter(fmt)
     root.addHandler(out)
-    if settings.log_dir and os.path.isdir(settings.log_dir):
+    if os.path.isdir(log_dir):
         try:
-            fh = logging.FileHandler(os.path.join(settings.log_dir, settings.service + ".log"), encoding="utf-8")
+            fh = logging.FileHandler(os.path.join(log_dir, service + ".log"), encoding="utf-8")
             fh.setFormatter(fmt)
             root.addHandler(fh)
         except OSError:
             pass
     root.setLevel(logging.WARNING)
-    log.setLevel(getattr(logging, settings.log_level.upper()))
+    log.setLevel(getattr(logging, level.upper()))
+    report_log.setLevel(logging.INFO)
+    report_log.propagate = False
+    for h in root.handlers:
+        report_log.addHandler(h)
     for name in ("quart", "uvicorn", "uvicorn.error", "uvicorn.access", "asyncpg", "hypercorn", "asyncio"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
@@ -241,7 +367,9 @@ REASONS_WHEN = {
                        "seconds and in minutes",
     "unexpected": "a release as retry for the worker's own fault: an exception in its own loop, a refusal it doesn't "
                   "know, 40P01 or 40001 five times in a row from the batch, or a call that fails the same way again "
-                  "after the contract check passed. reason is the exception's class, never its text",
+                  "after the contract check passed. reason is the exception's class, never its text. Since 2026.48.1 "
+                  "also a row of upkeep let go as failed: after four failed steps (reason: the class of the last "
+                  "failure), or a kind of upkeep the worker doesn't take (reason: UnknownWorkKind)",
 }
 
 HEALTH = {
@@ -249,11 +377,17 @@ HEALTH = {
     "working": ("work", "Working on the {stage} stage of run {run_id}", ("stage", "run_id")),
     "waiting_for_work": ("work", "Waiting for objects on run {run_id}", ("run_id",)),
     "winding_down": ("work", "Finishing up on run {run_id}", ("run_id",)),
+    "updating_classifications": ("work", "Updating classifications for program {program_id}", ("program_id", "scope")),
     "contract_missing": ("problem", "The database is missing functions this worker needs", ("missing",)),
     "starting": ("problem", "The worker is still starting", ()),
     "reconnecting": ("problem", "The worker is reconnecting to the database", ()),
     "stopping": ("problem", "The worker is stopping", ()),
+    "queue_set_aside": ("problem", "A queue of run {run_id} was set aside after the database refused it three times",
+                        ("run_id",)),
 }
+# The standard's own codes and sentences (standard 2026-48-37 section 7): word for word, "from": "standard"
+HEALTH_FROM_STANDARD = ("idle", "starting", "reconnecting", "stopping", "contract_missing",
+                        "working", "waiting_for_work", "winding_down")
 HEALTH_WHEN = {
     "idle": "holds no queue (also while a queue is set aside for a broken contract: the summary names none)",
     "working": "holds a queue, and neither waiting_for_work nor winding_down applies",
@@ -265,18 +399,27 @@ HEALTH_WHEN = {
     "reconnecting": "the link to the database broke after check-in, or a complete or a release timed out three "
                     "times (the database out of reach: the queue is kept). Not ready",
     "stopping": "SIGTERM: the status is stopping",
+    "updating_classifications": "holds a row of upkeep of kind classification (specification 2026-48-87, note "
+                                "2026-48-93): params program_id and scope (program, entity or inside); never the "
+                                "entity's name. detail.queue is null and detail.upkeep has the row's ids and counts",
+    "queue_set_aside": "a complete or a release of a run's queue was refused the same way three times (standard "
+                       "2026-48-37 section 12): the worker stopped renewing it and won't take it up again; not ready "
+                       "until the database no longer lists it as the worker's (about 3 minutes, when the conductor "
+                       "takes it back)",
 }
 
 
 def codes_documents():
     """(health codes, reasons): this worker's own, as the JSON it sends with each hand-off."""
-    health = {"version": "publish " + __version__, "worker_type": WORKER_TYPE, "codes": [
-        {"key": k, "code": code, "text": t, "params": list(p), "when": HEALTH_WHEN[code]}
+    health = {"version": "publish " + __version__, "worker_type": WORKER_TYPE, "standard": STANDARD, "codes": [
+        {"key": k, "code": code, "text": t, "params": list(p), "when": HEALTH_WHEN[code],
+         "from": "standard" if code in HEALTH_FROM_STANDARD else "publish"}
         for code, (k, t, p) in HEALTH.items()]}
     reasons = {"version": "publish " + __version__,
-               "note": "The reasons this worker sends, all with v_outcome retry. stopped, cancelled and paused send "
-                       "no reason: the database writes it. A failed item's reason, publish_failed, is the "
-                       "database's. One code for one sentence, no full stop, 200 characters at most.",
+               "note": "The reasons this worker sends: with v_outcome retry on a run's queue, and with failed on a row "
+                       "of upkeep. stopped, cancelled and paused send no reason: the database writes it. A failed "
+                       "item's reason, publish_failed, and a failed idle step's, upkeep_error, are the database's. "
+                       "One code for one sentence, no full stop, 200 characters at most.",
                "reasons": [{"code": code, "params": list(p), "text": t, "where": REASONS_WHEN[code],
                             "sent_by": "publish"} for code, (t, p) in REASONS.items()]}
     return health, reasons
@@ -354,8 +497,6 @@ class BatchRetryable(Exception):
 
 
 CONTRACT_STATES = {"42883", "3F000", "42501", "42P01"}
-BATCH_SQL = ("select sentinel.sys_post_publish_batch(v_run_id => $1, v_partition_id => $2, v_worker_id => $3, "
-             "v_attempt => $4, v_budget => $5)")
 
 
 def _is_link_error(exc):
@@ -568,13 +709,17 @@ class Database(object):
             except Exception:
                 con.terminate()
 
-    async def batch(self, run_id, partition_id, worker_id, attempt, budget):
-        """One call of sys_post_publish_batch on the batch connection. Autocommits; holds nothing open."""
+    async def batch_call(self, fn, **params):
+        """select sentinel.<fn>(name => value, ...) on the batch connection: its statement timeout and the worker's
+        cancel. Carries the publish batch, the steps of upkeep and the run's containers, one at a time."""
         con = self.batch_con
         if con is None or con.is_closed():
             raise DbGone("not_connected")
+        names = list(params)
+        sql = "select sentinel." + fn + "(" + ", ".join(n + " => $" + str(i + 1) for i, n in enumerate(names)) + ")"
+        args = [json.dumps(v) if isinstance(v, (dict, list)) else v for v in params.values()]
         try:
-            value = await con.fetchval(BATCH_SQL, run_id, partition_id, worker_id, attempt, budget)
+            value = await con.fetchval(sql, *args)
         except asyncpg.exceptions.QueryCanceledError:
             raise BatchCanceled()
         except (asyncpg.exceptions.DeadlockDetectedError, asyncpg.exceptions.SerializationError) as e:
@@ -587,7 +732,7 @@ class Database(object):
                 await self.close_batch()
                 raise DbGone(type(e).__name__)
             if e.sqlstate in CONTRACT_STATES:
-                raise ContractBroken("sys_post_publish_batch", e.sqlstate, type(e).__name__)
+                raise ContractBroken(fn, e.sqlstate, type(e).__name__)
             raise DbRefusal(e.sqlstate, hint, type(e).__name__)
         except asyncio.CancelledError:
             raise
@@ -600,7 +745,8 @@ class Database(object):
 
 
 # =====================================================================================
-# 5. The contract (01 section 3.3): eight functions, with the parameters the worker sends. All required.
+# 5. The contract (01 section 3.3): eight functions with the parameters the worker sends, all required; the four of
+#    upkeep when the database has them; one optional parameter.
 # =====================================================================================
 CONTRACT_BASE = {
     "sys_post_worker_checkin": ("v_worker_type", "v_worker_name", "v_worker_version", "v_address", "v_port",
@@ -620,6 +766,20 @@ CONTRACT_JOB = {
                                    "v_outcome", "v_code", "v_params", "v_text"),
 }
 
+# The four of upkeep (specification 2026-48-87, note 2026-48-93): all four or none, decided once at start before the
+# check-in. With all four the worker says it takes upkeep and they are part of the contract like the others; with none
+# (a database older than db 2026-48-13) it says nothing of upkeep and runs as 2026.47.1 does; with some, as with none.
+CONTRACT_UPKEEP = {
+    "sys_post_upkeep_step": ("v_work_id", "v_worker_id", "v_attempt", "v_budget_ms"),
+    "sys_post_upkeep_release": ("v_work_id", "v_worker_id", "v_attempt", "v_outcome", "v_code", "v_params", "v_text"),
+    "sys_post_upkeep_idle_step": ("v_worker_id", "v_budget_ms"),
+    "sys_post_publish_inside": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_budget_ms"),
+}
+# Optional: used when the database has it (standard 2026-48-37 sections 5, 6 and 18.2)
+CONTRACT_OPTIONAL = {
+    "sys_post_worker_checkin": ("v_report",),
+}
+
 _CONTRACT_SQL = """
 select p.proname, p.proargnames, p.proargmodes, has_function_privilege(p.oid, 'EXECUTE') as can_run
   from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
@@ -627,9 +787,11 @@ select p.proname, p.proargnames, p.proargmodes, has_function_privilege(p.oid, 'E
 """
 
 
-async def check_contract(db):
-    """(base_ok, job_ok, missing function names, details). A detail is 'fn', 'fn(v_param)' or 'fn (no execute)'."""
-    wanted = sorted(set(CONTRACT_BASE) | set(CONTRACT_JOB))
+async def check_contract(db, upkeep=False):
+    """A dict: base and job (True when they hold), missing (function names) and details ('fn', 'fn(v_param)' or
+    'fn (no execute)'), upkeep_missing (the four of upkeep: what is wrong with each, [] when all four hold), and
+    optional (each optional parameter: True when the database has it). With upkeep, the four are in the job."""
+    wanted = sorted(set(CONTRACT_BASE) | set(CONTRACT_JOB) | set(CONTRACT_UPKEEP) | set(CONTRACT_OPTIONAL))
     rows = await db.fetch_catalog(_CONTRACT_SQL, wanted)
     found = {}
     for r in rows:
@@ -657,9 +819,21 @@ async def check_contract(db):
     job = []
     for fn, params in CONTRACT_JOB.items():
         job += problems(fn, params)
+    up = []
+    for fn, params in CONTRACT_UPKEEP.items():
+        up += problems(fn, params)
+    up_absent = [fn for fn in CONTRACT_UPKEEP if fn not in found]
+    if upkeep:
+        job += up
+    optional = {}
+    for fn, params in CONTRACT_OPTIONAL.items():
+        for p in params:
+            optional[fn + "(" + p + ")"] = fn in found and any(p in names for names, _c in found[fn])
     details = sorted(set(base + job))
     names = sorted(set(d.split("(")[0].split(" ")[0] for d in details))
-    return not base, not base and not job, names, details
+    return {"base": not base, "job": not base and not job, "missing": names, "details": details,
+            "upkeep_missing": sorted(set(up)), "upkeep_absent": len(up_absent) == len(CONTRACT_UPKEEP),
+            "optional": optional}
 
 
 # =====================================================================================
@@ -676,7 +850,73 @@ class Abandon(Exception):
         self.sqlstate = sqlstate
 
 
-class Claim(object):
+class _Holder(object):
+    """What a queue and a row share: one call at a time on the batch connection, watched. A call in hand is cancelled
+    at once when the work is no longer the worker's, and 15 seconds after it is told to stop or after SIGTERM."""
+
+    def _log_ids(self):
+        return ""
+
+    def _cancel_due(self):
+        """When the call in hand is to be cancelled: at once when not held, 15 seconds after a stop, never else."""
+        if self.lost:
+            return time.monotonic()
+        if self.stop_kind is not None and self.stop_at is not None:
+            return self.stop_at + STOP_WITHIN_SEC
+        return None
+
+    async def _on_batch(self, fn, **params):
+        self.cancel_mark = False
+        self.in_batch = True
+        t0 = time.monotonic()
+        task = asyncio.ensure_future(self.db.batch_call(fn, **params))
+        try:
+            while not task.done():
+                self.poke.clear()
+                due = self._cancel_due()
+                wait = 1.0 if due is None else max(0.0, min(1.0, due - time.monotonic()))
+                p = asyncio.ensure_future(self.poke.wait())
+                try:
+                    await asyncio.wait({task, p}, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    p.cancel()
+                if task.done():
+                    break
+                due = self._cancel_due()
+                if due is not None and time.monotonic() >= due and not self.cancel_mark:
+                    self.cancel_mark = True                    # the mark goes first: a 57014 with it is its own
+                    told_ms = int((time.monotonic() - (self.stop_at or time.monotonic())) * 1000)
+                    why = "not_held" if self.lost else self.stop_kind
+                    try:
+                        sent = await self.db.cancel_batch()
+                    except Exception as e:
+                        sent = False
+                        log.warning("batch_cancel_failed " + self._log_ids() + " " + kv(why=type(e).__name__))
+                    if sent:
+                        log.info("batch_cancelled " + self._log_ids() + " " +
+                                 kv(call=fn, after_ms=int((time.monotonic() - t0) * 1000),
+                                    told_ms=0 if self.lost else told_ms, why=why))
+                    else:
+                        self.cancel_mark = False               # tried again in a second
+            return task.result()
+        finally:
+            self.in_batch = False
+            if not task.done():
+                task.cancel()
+
+    async def _nap(self, sec):
+        """A wait that a changed flag ends."""
+        if self.stop_pending():
+            return
+        self.poke.clear()
+        try:
+            await asyncio.wait_for(self.poke.wait(), sec)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+
+
+class Claim(_Holder):
+    kind = "run"
 
     def __init__(self, svc, run_id, partition_id, attempt, resumed):
         self.svc = svc
@@ -716,11 +956,23 @@ class Claim(object):
         self.started = time.monotonic()
         self.last_progress = self.started
         self.renewals = 0
+        self.tags_read = 0              # log only: what explains a slow batch (architect 2026-47-51)
+        # upkeep beside the queue (specification 2026-48-87 sections 4 and 5), only when the worker takes upkeep
+        self.upkeep_waiting = 0         # from each renewal: rows on offer to this worker
+        self.idle_stepping = True       # stops at stepped false, starts again when a renewal says rows wait
+        self.idle_steps = 0
+        self.last_idle_step = 0.0
+        self.last_inside = self.started
+        self.inside_done = 0
+        self.last_look = self.started   # the last publish batch: the look between two idle steps
 
     # ---- identity and figures
     def ids(self):
         return dict(v_run_id=self.run_id, v_stage=STAGE, v_partition_id=self.partition_id,
                     v_worker_id=self.worker_id, v_attempt=self.attempt)
+
+    def _log_ids(self):
+        return kv(run=self.run_id, partition=self.partition_id)
 
     def queue_block(self):
         return {"run_id": self.run_id, "stage": STAGE, "partition_id": self.partition_id, "attempt": self.attempt,
@@ -731,7 +983,8 @@ class Claim(object):
         return {"batches": self.batches, "objects": self.totals["objects"], "tags": self.totals["tags"],
                 "removed": self.totals["removed"], "failed": self.totals["failed"],
                 "last_batch_ms": self.last_batch_ms, "longest_batch_ms": self.longest_batch_ms,
-                "waiting": dict(self.waiting)}
+                "waiting": dict(self.waiting), "inside": self.inside_done, "upkeep_steps": self.idle_steps,
+                "upkeep_waiting": self.upkeep_waiting}
 
     def pct(self, p):
         if not self.batch_ms:
@@ -772,6 +1025,11 @@ class Claim(object):
         w = ans.get("waiting")
         if isinstance(w, dict):
             self.waiting = {"objects": w.get("objects"), "tags": w.get("tags")}
+        uw = ans.get("upkeep_waiting")
+        if isinstance(uw, int) and not isinstance(uw, bool):
+            if uw > 0:
+                self.idle_stepping = True              # rows wait: step them while the queue has nothing
+            self.upkeep_waiting = uw
         if ans.get("cancel"):
             self.request_stop("cancelled")
         elif ans.get("stop"):
@@ -893,7 +1151,8 @@ class Claim(object):
                                    removed=self.totals["removed"], failed=self.totals["failed"],
                                    batches=self.batches, seconds=int(time.monotonic() - self.started),
                                    batch_p50_ms=self.pct(0.5), batch_p95_ms=self.pct(0.95),
-                                   batch_max_ms=self.longest_batch_ms)
+                                   batch_max_ms=self.longest_batch_ms, tags_read=self.tags_read,
+                                   inside=self.inside_done, upkeep_steps=self.idle_steps)
         if outcome == "abandoned":
             log.error(line + " " + kv(sqlstate=self.abandon_sqlstate or "-"))
         else:
@@ -975,15 +1234,23 @@ class Claim(object):
             w = j.get("waiting")
             if isinstance(w, dict):
                 self.waiting = {"objects": w.get("objects"), "tags": w.get("tags")}
+            self.tags_read += int(j.get("tags_read") or 0)
             if items > 0:
                 self.state = "working"
                 self.last_progress = time.monotonic()
+                await self._between_batches()
                 continue
             if j.get("more_coming"):
                 self.state = "waiting_for_work"                # until a batch takes something again
                 await self._wait_more()
                 continue
             self.state = "working"
+            if self.svc.upkeep:                                # the run's containers first (spec 2026-48-87 section 5)
+                out = await self._finish_inside()
+                if out is not None:
+                    if out[0] == "retry":
+                        return await self._leave_retry(unexpected(out[1]))
+                    continue                                   # lost, a stop, a broken contract: the top decides
             r = await self._final("sys_post_partition_complete", v_summary=dict(self.totals))
             if r is None:
                 continue                                       # lost, or SIGTERM's time is up: the top decides
@@ -993,92 +1260,149 @@ class Claim(object):
             if r.get("why") == "not_held":
                 self.mark_lost("complete")
                 return "not_held"
+            if r.get("why") == "inside_waiting":               # another queue's batch came late, or another worker
+                if not int(r.get("waiting") or 0) and int(r.get("taken") or 0):   # has them in hand
+                    await self._nap(INSIDE_TAKEN_WAIT_SEC)
+                continue
             # objects_waiting, more_coming: something was dealt after the last batch: back to the batches
 
-    async def _nap(self, sec):
-        """A wait that a changed flag ends."""
-        if self.stop_pending():
+    # ---- upkeep beside the queue, and the run's containers (specification 2026-48-87 sections 4 and 5)
+    async def _between_batches(self):
+        """A busy queue: one idle step and one call for the run's containers, each at most once a minute."""
+        if not self.svc.upkeep or self.stop_pending():
             return
-        self.poke.clear()
-        try:
-            await asyncio.wait_for(self.poke.wait(), sec)
-        except (asyncio.TimeoutError, TimeoutError):
-            pass
+        now = time.monotonic()
+        if self.upkeep_waiting > 0 and self.idle_stepping and now - self.last_idle_step >= BETWEEN_BATCHES_SEC:
+            await self._idle_step_once()
+        if not self.stop_pending() and now - self.last_inside >= BETWEEN_BATCHES_SEC:
+            await self._inside_once(INSIDE_BUSY_BUDGET_MS)
 
-    async def _wait_more(self):
-        """Nothing waits, more is coming: a NOTIFY run_work for this queue, 5 seconds, a flag, or SIGTERM."""
-        if self.stop_pending():
+    async def _idle_step_once(self):
+        """One sys_post_upkeep_idle_step: its answer, or None when the call didn't answer. The row it worked stays free:
+        nothing to let go and nothing to finish."""
+        try:
+            r = await self._on_batch("sys_post_upkeep_idle_step", v_worker_id=self.worker_id,
+                                     v_budget_ms=STEP_BUDGET_MS)
+        except (BatchCanceled, BatchRetryable, DbGone):
+            return None
+        except ContractBroken as e:
+            self.contract_broken = (e.fn, e.sqlstate, e.cls)
+            return None
+        except DbRefusal as r:
+            if r.hint == "worker_not_found":
+                self.mark_lost("worker_not_found")
+                self.svc.worker_gone()
+            else:
+                log.warning("upkeep_idle_refused " + self._log_ids() + " " + kv(sqlstate=r.sqlstate, hint=r.hint or "-"))
+                self.idle_stepping = False
+            return None
+        finally:
+            self.last_idle_step = time.monotonic()
+        if not isinstance(r, dict):
+            self.idle_stepping = False
+            return None
+        if r.get("stepped"):
+            self.idle_steps += 1
+        elif r.get("why") != "waited":
+            self.idle_stepping = False                 # none_waiting, not_offered, worker_busy, failed: until a renewal
+        return r
+
+    async def _inside_once(self, budget, refusal_raises=False):
+        """One sys_post_publish_inside: its answer, or None when it didn't answer or the queue isn't held."""
+        try:
+            r = await self._on_batch("sys_post_publish_inside", v_run_id=self.run_id, v_partition_id=self.partition_id,
+                                     v_worker_id=self.worker_id, v_attempt=self.attempt, v_budget_ms=budget)
+        except (BatchCanceled, BatchRetryable, DbGone):
+            return None
+        except ContractBroken as e:
+            self.contract_broken = (e.fn, e.sqlstate, e.cls)
+            return None
+        except DbRefusal as r:
+            if r.hint == "worker_not_found":
+                self.mark_lost("worker_not_found")
+                self.svc.worker_gone()
+                return None
+            if refusal_raises:
+                raise
+            log.warning("inside_refused " + self._log_ids() + " " + kv(sqlstate=r.sqlstate, hint=r.hint or "-"))
+            return None
+        finally:
+            self.last_inside = time.monotonic()
+        if not isinstance(r, dict) or not r.get("held"):
+            self.mark_lost("inside")
+            return None
+        self.inside_done += int(r.get("inside") or 0)
+        return r
+
+    async def _finish_inside(self):
+        """Before complete: the run's containers until none waits and none is taken. None when done; ('stop',) when
+        the top must look (lost, a stop, a broken contract, a lost link); ('retry', class) for a refusal."""
+        while True:
+            if self.stop_pending():
+                return ("stop",)
+            try:
+                r = await self._inside_once(INSIDE_BUDGET_MS, refusal_raises=True)
+            except DbRefusal as e:
+                return ("retry", e.cls)
+            if r is None:
+                return ("stop",)
+            waiting, taken = int(r.get("waiting") or 0), int(r.get("taken") or 0)
+            if waiting == 0 and taken == 0:
+                return None
+            if not int(r.get("inside") or 0):
+                # nothing taken this time: the lock was busy (waiting above 0), or another worker has them in hand
+                await self._nap(INSIDE_TAKEN_WAIT_SEC if waiting == 0 else WAITED_PAUSE_SEC)
+
+    async def _wait_for_work(self, sec):
+        """Up to sec: a NOTIFY run_work for this queue, a flag, or SIGTERM ends it."""
+        if self.stop_pending() or sec <= 0:
             return
         self.poke.clear()
         a = asyncio.ensure_future(self.work_event.wait())
         b = asyncio.ensure_future(self.poke.wait())
         try:
-            await asyncio.wait({a, b}, timeout=WAIT_MORE_SEC, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({a, b}, timeout=sec, return_when=asyncio.FIRST_COMPLETED)
         finally:
             a.cancel()
             b.cancel()
 
-    def _cancel_due(self):
-        """When the batch in hand is to be cancelled: at once when not held, 15 seconds after a stop, never else."""
-        if self.lost:
-            return time.monotonic()
-        if self.stop_kind is not None and self.stop_at is not None:
-            return self.stop_at + STOP_WITHIN_SEC
-        return None
+    async def _wait_more(self):
+        """Nothing waits, more is coming: a NOTIFY run_work for this queue, 5 seconds, a flag, or SIGTERM. When rows of
+        upkeep wait (the last renewal's upkeep_waiting), one step, one look: an idle step, and after each the batch only
+        if the notification came or 5 seconds passed (note 2026-48-93 point 6). Stepping stops at stepped false."""
+        if self.stop_pending():
+            return
+        if self.svc.upkeep and self.upkeep_waiting > 0 and self.idle_stepping:
+            while not self.stop_pending():
+                if self.work_event.is_set() or time.monotonic() - self.last_look >= WAIT_MORE_SEC:
+                    return
+                r = await self._idle_step_once()
+                if r is None or self.stop_pending():
+                    return
+                if r.get("stepped"):
+                    continue
+                if r.get("why") == "waited":
+                    await self._wait_for_work(WAITED_PAUSE_SEC)    # a held lock: a second, not a spin
+                    continue
+                break                                              # stepping stopped: wait as before
+        await self._wait_for_work(WAIT_MORE_SEC - (time.monotonic() - self.last_look))
 
     async def _batch(self):
         self.work_event.clear()
-        self.cancel_mark = False
-        self.in_batch = True
         t0 = time.monotonic()
-        task = asyncio.ensure_future(self.db.batch(self.run_id, self.partition_id, self.worker_id, self.attempt,
-                                                   self.svc.s.budget))
-        ok = False
-        try:
-            while not task.done():
-                self.poke.clear()
-                due = self._cancel_due()
-                wait = 1.0 if due is None else max(0.0, min(1.0, due - time.monotonic()))
-                p = asyncio.ensure_future(self.poke.wait())
-                try:
-                    await asyncio.wait({task, p}, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    p.cancel()
-                if task.done():
-                    break
-                due = self._cancel_due()
-                if due is not None and time.monotonic() >= due and not self.cancel_mark:
-                    self.cancel_mark = True                    # the mark goes first: a 57014 with it is its own
-                    told_ms = int((time.monotonic() - (self.stop_at or time.monotonic())) * 1000)
-                    why = "not_held" if self.lost else self.stop_kind
-                    try:
-                        sent = await self.db.cancel_batch()
-                    except Exception as e:
-                        sent = False
-                        log.warning("batch_cancel_failed " + kv(run=self.run_id, why=type(e).__name__))
-                    if sent:
-                        log.info("batch_cancelled " + kv(run=self.run_id, after_ms=int((time.monotonic() - t0) * 1000),
-                                                         told_ms=0 if self.lost else told_ms, why=why))
-                    else:
-                        self.cancel_mark = False               # tried again in a second
-            result = task.result()
-            ok = True
-            return result
-        finally:
-            self.in_batch = False
-            if not task.done():
-                task.cancel()
-            ms = int((time.monotonic() - t0) * 1000)
-            if ok:
-                self.batches += 1
-                self.batch_ms.append(ms)
-                self.last_batch_ms = ms
-                self.longest_batch_ms = max(self.longest_batch_ms, ms)
-                if ms >= SLOW_BATCH_MS:
-                    r = task.result() if task.done() and not task.cancelled() else {}
-                    r = r if isinstance(r, dict) else {}
-                    log.info("batch_slow " + kv(run=self.run_id, ms=ms, items=r.get("items", "?"),
-                                                tags=r.get("tags", "?")))
+        r = await self._on_batch("sys_post_publish_batch", v_run_id=self.run_id, v_partition_id=self.partition_id,
+                                 v_worker_id=self.worker_id, v_attempt=self.attempt, v_budget=self.svc.s.budget)
+        ms = int((time.monotonic() - t0) * 1000)
+        self.last_look = time.monotonic()
+        self.batches += 1
+        self.batch_ms.append(ms)
+        self.last_batch_ms = ms
+        self.longest_batch_ms = max(self.longest_batch_ms, ms)
+        if ms >= SLOW_BATCH_MS:
+            rr = r if isinstance(r, dict) else {}
+            log.info("batch_slow " + kv(run=self.run_id, ms=ms, items=rr.get("items", "?"), tags=rr.get("tags", "?"),
+                                        tags_read=rr.get("tags_read", "?")))
+        return r
 
     # ---- complete and release (01 section 8; note 2026-47-47 section 2, point 2)
     async def _wait_reconnected(self, sec):
@@ -1227,12 +1551,264 @@ class Claim(object):
 
 
 # =====================================================================================
+# 6b. The row: one row of upkeep (specification 2026-48-87 sections 2 and 3, as note 2026-48-93 amends them)
+# =====================================================================================
+class Row(_Holder):
+    """A row of upkeep held like a queue: the worker is busy until it is closed, let go or lost. It steps the row back
+    to back on the batch connection; each step is at most half a second of work, committed in the database, and renews
+    the row's lease, so there is no renew timer. Nothing of the row's state is kept here beyond its ids and counts."""
+    kind = "upkeep"
+
+    def __init__(self, svc, ans, resumed):
+        self.svc = svc
+        self.db = svc.db
+        self.worker_id = svc.worker_id
+        work = ans.get("work") if isinstance(ans.get("work"), dict) else {}
+        self.work_id = int(ans["work_id"])
+        self.work_kind = str(ans.get("work_kind") or "")
+        self.attempt = int(ans["attempt"])
+        self.program_id = work.get("program_id")
+        self.scope = work.get("scope")
+        self.source_id = work.get("source_id")
+        # work["entity"] is the client's text: never logged, never in a summary, not kept
+        self.done = work.get("done")
+        self.total = work.get("total")
+        self.failures = work.get("failures")
+        self.resumed = bool(resumed)
+        self.key = None
+        self.state = "working"
+        self.stop_kind = None
+        self.stop_at = None
+        self.sigterm_at = None
+        self.lost = False
+        self.contract_broken = None
+        self.contract_retry = None
+        self.set_aside = False
+        self.db_trouble = False
+        self.finished = False
+        self.in_batch = False
+        self.cancel_mark = False
+        self.poke = asyncio.Event()
+        self.work_event = asyncio.Event()       # (a queue's; kept so the service can treat both alike)
+        self.renew_wake = asyncio.Event()
+        self.task = None
+        self.started = time.monotonic()
+        self.last_progress = self.started
+        self.steps = 0
+        self.waited = 0
+        self.last_failure = None
+
+    def _log_ids(self):
+        return kv(work=self.work_id, kind=self.work_kind or "-", program=self.program_id, scope=self.scope)
+
+    def queue_block(self):
+        return None
+
+    def upkeep_block(self):
+        return {"work_id": self.work_id, "work_kind": self.work_kind, "program_id": self.program_id,
+                "scope": self.scope, "source_id": self.source_id, "attempt": self.attempt, "done": self.done,
+                "total": self.total, "failures": self.failures, "steps": self.steps,
+                "seconds_since_progress": int(time.monotonic() - self.last_progress)}
+
+    def request_stop(self, kind):
+        # In this build only the worker winding down stops a row (note 2026-48-93 section 3)
+        if self.stop_kind is None:
+            self.stop_at = time.monotonic()
+            log.info("publish_upkeep_told " + self._log_ids() + " " + kv(why=kind))
+        self.stop_kind = kind
+        if kind == "sigterm" and self.sigterm_at is None:
+            self.sigterm_at = time.monotonic()
+        self.poke.set()
+
+    def mark_lost(self, why):
+        if not self.lost:
+            self.lost = True
+        self.poke.set()
+
+    def stop_pending(self):
+        return self.lost or self.stop_kind is not None or self.contract_broken is not None
+
+    async def run(self):
+        log.info("publish_upkeep_claim " + self._log_ids() + " " +
+                 kv(source=self.source_id, attempt=self.attempt, failures=self.failures, done=self.done,
+                    total=self.total, resumed=str(self.resumed).lower()))
+        outcome = "lost"
+        try:
+            outcome = await self._work()
+        except NotService:
+            outcome = "kept"
+            self.svc.fatal("not_service")
+        except asyncio.CancelledError:
+            outcome = "kept"
+        except Exception as e:
+            log.error("publish_upkeep_fault " + self._log_ids() + " " + kv(where=where(e)))
+            outcome = await self._release_failed(type(e).__name__)
+        finally:
+            self.finished = True
+            line = "publish_upkeep_end " + self._log_ids() + " " + kv(
+                outcome=outcome, done=self.done, total=self.total, steps=self.steps, waited=self.waited,
+                seconds=int(time.monotonic() - self.started))
+            if outcome == "failed":
+                log.warning(line + " " + kv(reason=self.last_failure or "-"))
+            else:
+                log.info(line)
+            self.svc.claim_ended(self, outcome)
+
+    async def _work(self):
+        if self.work_kind not in UPKEEP_KINDS:
+            # can't be offered since db 2026-48-14; if it ever is, let it go as failed with its reason
+            log.warning("publish_upkeep_unknown_kind " + self._log_ids())
+            return await self._release_failed("UnknownWorkKind")
+        failed_calls = 0
+        link_wait = 1.0
+        while True:
+            if self.lost:
+                return "lost"
+            if self.contract_broken is not None:
+                out = await self._contract_hold()
+                if out is not None:
+                    return out
+                continue
+            if self.stop_kind is not None:              # winding down: the step in hand is finished; let the row go
+                return await self._release_stopped()
+            try:
+                await self.db.ensure_batch()
+            except DbGone:
+                await self._nap(link_wait)
+                link_wait = min(link_wait * 2, RECONNECT_MAX_SEC)
+                continue
+            link_wait = 1.0
+            failure = None
+            try:
+                r = await self._on_batch("sys_post_upkeep_step", v_work_id=self.work_id, v_worker_id=self.worker_id,
+                                         v_attempt=self.attempt, v_budget_ms=STEP_BUDGET_MS)
+            except BatchCanceled:
+                if self.cancel_mark:
+                    continue                            # its own cancel (SIGTERM): nothing of the step kept
+                failure = "QueryCanceledError"
+            except BatchRetryable as e:
+                failure = e.cls
+            except DbGone:
+                log.warning("batch_link_lost " + self._log_ids())
+                continue                                # the database out of reach: keep the row, step again
+            except ContractBroken as e:
+                self.contract_broken = (e.fn, e.sqlstate, e.cls)
+                continue
+            except DbRefusal as e:
+                if e.hint == "worker_not_found":
+                    self.svc.worker_gone()
+                    return "lost"
+                failure = e.cls
+            if failure is None and not isinstance(r, dict):
+                failure = "AnswerInvalid"
+            if failure is not None:
+                failed_calls += 1
+                self.last_failure = failure
+                log.warning("publish_upkeep_step_failed " + self._log_ids() + " " + kv(n=failed_calls, why=failure))
+                if self.contract_retry is not None:
+                    self.contract_retry = None
+                if failed_calls >= STEP_FAILED_TRIES:
+                    return await self._release_failed(failure)
+                await self._nap(STEP_RETRY_WAITS[min(failed_calls - 1, len(STEP_RETRY_WAITS) - 1)])
+                continue
+            failed_calls = 0
+            self.contract_retry = None
+            if not r.get("held"):
+                return "lost"                            # the row is no longer the worker's: not an error
+            self.steps += 1
+            done, total = r.get("done"), r.get("total")
+            if done is not None and done != self.done:
+                self.last_progress = time.monotonic()
+            self.done, self.total = done, total
+            if r.get("closed"):
+                return "closed"
+            if r.get("waited"):
+                self.waited += 1
+                await self._nap(WAITED_PAUSE_SEC)       # a held lock is not a failure: a second, then step again
+
+    async def _release(self, outcome, why=None):
+        """sys_post_upkeep_release on the pool. Its answer, or None when the database didn't answer (the lease then
+        runs out by itself)."""
+        code = params = text = None
+        if why is not None:
+            code, params, text = why["code"], why["params"], why["text"]
+        try:
+            ans = await self.db.call("sys_post_upkeep_release", v_work_id=self.work_id, v_worker_id=self.worker_id,
+                                     v_attempt=self.attempt, v_outcome=outcome, v_code=code, v_params=params,
+                                     v_text=text)
+        except (DbGone, DbRefusal, ContractBroken) as e:
+            log.warning("publish_upkeep_release_failed " + self._log_ids() + " " +
+                        kv(outcome=outcome, why=type(e).__name__))
+            return None
+        if isinstance(ans, dict):
+            if ans.get("done") is not None:
+                self.done = ans.get("done")
+            if ans.get("failures") is not None:
+                self.failures = ans.get("failures")
+        return ans
+
+    async def _release_stopped(self):
+        ans = await self._release("stopped")
+        if ans is None:
+            return "kept"                                # unanswered: the lease runs out
+        return "stopped" if ans.get("released") else "lost"
+
+    async def _release_failed(self, cls):
+        self.last_failure = cls
+        ans = await self._release("failed", unexpected(cls))
+        if ans is None:
+            return "failed"                              # unanswered: the lease runs out, and counts as a failure
+        if not ans.get("released"):
+            return "lost"
+        if ans.get("given_up"):
+            log.warning("publish_upkeep_given_up " + self._log_ids() + " " + kv(failures=ans.get("failures")))
+        return "failed"
+
+    async def _contract_hold(self):
+        """A broken contract with a row in hand: set aside (off the summary, no steps), the contract checked at 5, 15 and
+        30 seconds and then every 60; when it passes, sys_get_partitions_held decides. The same failure again after
+        that is a failed call."""
+        fn, sqlstate, cls = self.contract_broken
+        if self.contract_retry == (fn, sqlstate):
+            self.contract_broken = None
+            log.error("contract_not_the_cause " + self._log_ids() + " " + kv(call=fn, sqlstate=sqlstate))
+            return await self._release_failed(cls)
+        log.error("publish_upkeep_set_aside " + self._log_ids() + " " + kv(call=fn, sqlstate=sqlstate))
+        self.set_aside = True
+        seq = self.svc.contract_seq
+        self.svc.contract_broke()
+        while True:
+            if self.svc.stopping or self.svc.fatal_reason:
+                return "kept"
+            if self.db.connected and self.svc.contract_seq > seq and self.svc.contract["job"]:
+                try:
+                    held = await self.db.call("sys_get_partitions_held", v_worker_id=self.worker_id)
+                    break
+                except (DbGone, ContractBroken, DbRefusal):
+                    seq = self.svc.contract_seq
+            await asyncio.sleep(0.5)
+        held = held if isinstance(held, list) else []
+        mine = any(isinstance(h, dict) and h.get("kind") == "upkeep" and h.get("work_id") == self.work_id
+                   and h.get("attempt") == self.attempt for h in held)
+        self.set_aside = False
+        self.contract_broken = None
+        if not mine:
+            return "lost"
+        self.contract_retry = (fn, sqlstate)
+        return None
+
+
+# =====================================================================================
 # 7. The service
 # =====================================================================================
 class Service(object):
 
-    def __init__(self, settings, db=None):
+    def __init__(self, settings, db=None, report=None):
         self.s = settings
+        self.report = report            # the worker's report (standard 18): sent at check-in when the database takes it
+        self.upkeep = None              # decided once at start, before check-in: True when the database has the four
+        self.upkeep_why = None
+        self.checkin_report = False     # the check-in has v_report
         self.db = db if db is not None else Database(settings)
         self.db.on_contract_broken = self.contract_broke
         self.db.on_notify = self._on_notify
@@ -1251,6 +1827,7 @@ class Service(object):
         self.abandoned = set()          # (run, partition, attempt) not to be taken up again while still held
         self.counts = {"completed": 0, "released": {"stopped": 0, "cancelled": 0, "paused": 0, "retry": 0},
                        "lost": 0, "abandoned": 0, "kept": 0}
+        self.row_counts = {"closed": 0, "stopped": 0, "failed": 0, "lost": 0, "kept": 0}
         self.asks = {"count": 0, "last_ask": None, "last_answer": None}
         self._wake = asyncio.Event()
         self._ask_now = asyncio.Event()
@@ -1269,7 +1846,8 @@ class Service(object):
     def ready(self):
         c = self.claim
         return (self.db.connected and self.worker_id is not None and self.contract["job"] and self.read_work
-                and not self.stopping and self.fatal_reason is None and not (c is not None and c.db_trouble))
+                and not self.stopping and self.fatal_reason is None and not (c is not None and c.db_trouble)
+                and not self.abandoned)
 
     def ready_step(self):
         c = self.claim
@@ -1283,6 +1861,8 @@ class Service(object):
             return "checking_in"
         if not self.read_work:
             return "reading_held"
+        if self.abandoned:
+            return "queue_set_aside"
         return "ready"
 
     def _shown_claim(self):
@@ -1299,24 +1879,34 @@ class Service(object):
             problem = health_item("contract_missing", {"missing": self.contract["missing"]})
         elif self.worker_id is not None and (not self.db.connected or (c is not None and c.db_trouble)):
             problem = health_item("reconnecting")
+        elif self.abandoned and self.read_work:
+            problem = health_item("queue_set_aside", {"run_id": sorted(self.abandoned)[0][0]})
         else:
             problem = health_item("starting")
         shown = self._shown_claim()
+        row = shown if (shown is not None and shown.kind == "upkeep") else None
+        queue = shown if (shown is not None and shown.kind == "run") else None
         if shown is None:
             work = health_item("idle")
-        elif shown.stop_kind or self.stopping:
-            work = health_item("winding_down", {"run_id": shown.run_id})
-        elif shown.state == "waiting_for_work":
-            work = health_item("waiting_for_work", {"run_id": shown.run_id})
+        elif row is not None:
+            work = health_item("updating_classifications", {"program_id": row.program_id, "scope": row.scope})
+        elif queue.stop_kind or self.stopping:
+            work = health_item("winding_down", {"run_id": queue.run_id})
+        elif queue.state == "waiting_for_work":
+            work = health_item("waiting_for_work", {"run_id": queue.run_id})
         else:
-            work = health_item("working", {"stage": STAGE, "run_id": shown.run_id})
-        return {"ready": self.ready, "problem": problem, "work": work,
-                "detail": {"queue": shown.queue_block() if shown else None, "last_ask": self.asks["last_ask"],
-                           "publish": shown.publish_block() if shown else None}}
+            work = health_item("working", {"stage": STAGE, "run_id": queue.run_id})
+        detail = {"queue": queue.queue_block() if queue else None, "last_ask": self.asks["last_ask"],
+                  "publish": queue.publish_block() if queue else None}
+        if self.upkeep:
+            detail["upkeep"] = row.upkeep_block() if row else None
+        return {"ready": self.ready, "problem": problem, "work": work, "detail": detail}
 
     def status(self):
         shown = self._shown_claim()
-        c = self.claim
+        row = shown if (shown is not None and shown.kind == "upkeep") else None
+        shown = shown if (shown is not None and shown.kind == "run") else None
+        c = self.claim if (self.claim is not None and self.claim.kind == "run") else None
         return {
             "worker": {"name": self.s.service, "id": self.worker_id, "version": __version__,
                        "status": self.status_word, "started_at": self.started_at.isoformat(),
@@ -1324,8 +1914,11 @@ class Service(object):
             "database": {"connected": self.db.connected, "listening": self.db.listening, "lock": None,
                          "contract": {"ok": self.contract["job"], "missing": self.contract["missing"],
                                       "details": self.contract["details"], "checked_at": self.contract["checked_at"]},
+                         "upkeep": {"takes": self.upkeep, "kinds": list(UPKEEP_KINDS) if self.upkeep else [],
+                                    "why_not": self.upkeep_why},
                          "last_heartbeat": self.last_heartbeat, "health_sent": self.health_sent},
             "queue": shown.queue_block() if shown else None,
+            "upkeep": row.upkeep_block() if row else None,
             "asks": {"count": self.asks["count"], "last_ask": self.asks["last_ask"],
                      "last_answer": self.asks["last_answer"], "poll_sec": self.s.poll_sec},
             "publish": {"current": shown.publish_block() if shown else None,
@@ -1335,12 +1928,15 @@ class Service(object):
                         "since_start": {"completed": self.counts["completed"],
                                         "released": dict(self.counts["released"]),
                                         "lost": self.counts["lost"], "abandoned": self.counts["abandoned"],
-                                        "kept": self.counts["kept"]}},
+                                        "kept": self.counts["kept"], "rows": dict(self.row_counts)}},
             "health": self.health(),
         }
 
     def capabilities(self):
-        return {"publish": {"types": []}}      # able for every type of data source: publishing is the same work
+        caps = {"publish": {"types": []}}      # able for every type of data source: publishing is the same work
+        if self.upkeep:
+            caps["upkeep"] = list(UPKEEP_KINDS)  # the kinds of upkeep it takes (specification 2026-48-87 section 1)
+        return caps
 
     def version(self):
         return __version__
@@ -1372,6 +1968,8 @@ class Service(object):
 
     def _on_notify(self, channel, payload):
         if channel == "run_request":
+            if (payload or "").startswith("upkeep:") and not self.upkeep:
+                return                           # a row of upkeep (never a run id): not offered to this worker
             if self.claim is None:
                 self._ask_now.set()
         elif channel == "run_work":
@@ -1381,7 +1979,8 @@ class Service(object):
 
     # ---- life
     async def start(self):
-        log.info("publish_start " + kv(version=__version__, python=sys.version.split()[0]) + " " + self.s.describe())
+        log.info("publish_start " + kv(version=__version__, python=sys.version.split()[0], standard=STANDARD,
+                                       platform=_platform()))
         self._task = asyncio.create_task(self._supervise())
         self._ask_task = asyncio.create_task(self._ask_loop())
 
@@ -1394,7 +1993,9 @@ class Service(object):
                     self._asking = False
                     try:
                         await self.db.connect()
-                    except DbGone:
+                    except DbGone as e:
+                        # the class only (InvalidPasswordError, OSError, ...): never the driver's text, never the host
+                        log.warning("db_connect_failed " + kv(why=str(e) or "-", retry_sec=int(backoff)))
                         await self._sleep(backoff)
                         backoff = min(backoff * 2, RECONNECT_MAX_SEC)
                         continue
@@ -1417,6 +2018,8 @@ class Service(object):
                 if now >= self._ping_due:
                     self._ping_due = now + PING_SEC
                     await self.db.ping()
+                if self.abandoned and self.claim is None and self._reconcile_due is None:
+                    self._reconcile_due = now + self.s.poll_sec           # until the database no longer lists it
                 if (self._reconcile_due is not None and now >= self._reconcile_due and self.contract["job"]
                         and self.worker_id is not None and self.claim is None and not self.stopping):
                     self._reconcile_due = None
@@ -1458,7 +2061,20 @@ class Service(object):
 
     async def _check_contract(self):
         self._contract_due = time.monotonic() + CONTRACT_SEC
-        base, job, missing, details = await check_contract(self.db)
+        res = await check_contract(self.db, upkeep=bool(self.upkeep))
+        if self.upkeep is None:
+            # decided once, at the first check, before the check-in (specification 2026-48-87 section 1)
+            if not res["upkeep_missing"]:
+                self.upkeep = True
+                res = await check_contract(self.db, upkeep=True)
+                log.info("upkeep " + kv(kinds=",".join(UPKEEP_KINDS)))
+            else:
+                self.upkeep = False
+                self.upkeep_why = "database_without_upkeep" if res["upkeep_absent"] else "database_partial_upkeep"
+                names = sorted(set(d.split("(")[0].split(" ")[0] for d in res["upkeep_missing"]))
+                log.info("upkeep_off " + kv(why=self.upkeep_why) + ("" if res["upkeep_absent"] else " missing=" + ",".join(names)))
+            self.checkin_report = bool(res["optional"].get("sys_post_worker_checkin(v_report)"))
+        base, job, missing, details = res["base"], res["job"], res["missing"], res["details"]
         changed = details != self.contract["details"] or self.contract["checked_at"] is None
         self.contract.update(base=base, job=job, missing=missing, details=details, checked_at=now_iso())
         self.contract_seq += 1
@@ -1473,9 +2089,10 @@ class Service(object):
             self._heartbeat_due = 0.0        # the summary says so at once
 
     async def _checkin(self):
+        extra = {"v_report": self.report} if (self.checkin_report and self.report) else {}
         ans = await self.db.call("sys_post_worker_checkin", v_worker_type=WORKER_TYPE, v_worker_name=self.s.service,
                                  v_worker_version=self.version(), v_address=self.s.address, v_port=self.s.port,
-                                 v_capabilities=self.capabilities())
+                                 v_capabilities=self.capabilities(), **extra)
         self.worker_id = int(ans["worker_id"])
         log.info("checked_in " + kv(worker_id=self.worker_id, version=self.version()))
         self._heartbeat_due = 0.0
@@ -1518,16 +2135,31 @@ class Service(object):
         held = [h for h in (held if isinstance(held, list) else []) if isinstance(h, dict)]
         keys = set()
         for h in held:
+            if h.get("kind", "run") != "run":
+                continue
             try:
                 keys.add((int(h["run_id"]), int(h.get("partition_id", 1)), int(h["attempt"])))
             except (KeyError, TypeError, ValueError):
                 pass
         self.abandoned &= keys                   # gone from the list: the conductor took it back
-        if not self.read_work:
+        first = not self.read_work
+        taken = 0
+        if first:
             self.read_work = True
             self.status_word = "active"
             await self._heartbeat()              # the database offers a queue only to a worker it sees active
         for h in held:
+            kind = h.get("kind", "run")
+            if kind == "upkeep":                 # a row it held: carry on with it (note 2026-48-93 section 4)
+                async with self.claim_lock:
+                    if self.claim is not None or self.stopping:
+                        continue
+                    try:
+                        self._start_row(h, resumed=True)
+                        taken += 1
+                    except (KeyError, TypeError, ValueError):
+                        log.error("held_row_unreadable")
+                continue
             if h.get("stage") != STAGE:
                 log.warning("held_other_stage " + kv(run=h.get("run_id"), stage=h.get("stage")))
                 continue
@@ -1538,6 +2170,9 @@ class Service(object):
                 if self.claim is not None or self.stopping:
                     continue
                 self._start_claim(k[0], k[1], k[2], resumed=True)
+                taken += 1
+        if first:
+            log.info("active " + kv(worker_id=self.worker_id, held=taken))
 
     def _start_claim(self, run_id, partition_id, attempt, resumed):
         c = Claim(self, run_id, partition_id, attempt, resumed)
@@ -1545,8 +2180,16 @@ class Service(object):
         c.task = asyncio.create_task(c.run())
         return c
 
+    def _start_row(self, ans, resumed):
+        r = Row(self, ans, resumed)
+        self.claim = r
+        r.task = asyncio.create_task(r.run())
+        return r
+
     def claim_ended(self, claim, outcome):
-        if outcome == "completed":
+        if claim.kind == "upkeep":
+            self.row_counts[outcome if outcome in self.row_counts else "lost"] += 1
+        elif outcome == "completed":
             self.counts["completed"] += 1
         elif outcome in self.counts["released"]:
             self.counts["released"][outcome] += 1
@@ -1587,7 +2230,7 @@ class Service(object):
                 log.error("ask " + kv(where=where(e)))
 
     async def ask(self):
-        """One ask for a publish queue. True when one was taken."""
+        """One ask for work: a publish queue or a row of upkeep. True when one was taken."""
         async with self.claim_lock:
             if self.claim is not None or self.stopping:
                 return False
@@ -1613,6 +2256,15 @@ class Service(object):
             if not isinstance(ans, dict):
                 self.asks["last_answer"] = "?"
                 return False
+            if ans.get("claimed") and ans.get("kind") == "upkeep":
+                self.asks["last_answer"] = "claimed"
+                try:
+                    self._start_row(ans, resumed=False)
+                except (KeyError, TypeError, ValueError):
+                    log.error("ask_answer " + kv(kind="upkeep_without_ids"))
+                    self._reconcile_due = 0.0
+                    return False
+                return True
             if ans.get("claimed"):
                 self.asks["last_answer"] = "claimed"
                 try:
@@ -1663,9 +2315,9 @@ class Service(object):
 # =====================================================================================
 # 8. Endpoints
 # =====================================================================================
-def create_app(settings):
+def create_app(settings, report=None):
     app = Quart(__name__)
-    svc = Service(settings)
+    svc = Service(settings, report=report)
     app.config["service"] = svc
 
     @app.before_serving
@@ -1706,16 +2358,21 @@ def create_app(settings):
 # 9. main
 # =====================================================================================
 def main():
+    report, lines = build_report()
+    setup_logging()
+    for line in lines:                                       # the report first, before the settings are checked
+        report_log.info(line)
     try:
         settings = Settings()
     except SettingsError as e:
-        print(time.strftime("%Y-%m-%d %H:%M:%S") + "|ERROR|publish settings " + e.variable + ": " + e.why, flush=True)
+        report_log.error("settings_invalid " + e.variable + ": " + e.why)
+        logging.shutdown()
         os._exit(2)
-    setup_logging(settings)
+    report_log.info("settings_ok")
 
     import uvicorn
 
-    app = create_app(settings)
+    app = create_app(settings, report)
     svc = app.config["service"]
     exit_code = {"code": 0}
 
